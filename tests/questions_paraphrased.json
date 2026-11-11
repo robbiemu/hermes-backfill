@@ -1,0 +1,14 @@
+[
+ {"question": "Which code editor do I use?", "answer": "Neovim"},
+ {"question": "What programming language do I like best?", "answer": "Rust"},
+ {"question": "How do I get to the office each day?", "answer": "train"},
+ {"question": "Should distances be given in kilometres or miles?", "answer": "metric"},
+ {"question": "Which database engine powers Atlas?", "answer": "PostgreSQL"},
+ {"question": "How do we run the app on our laptops?", "answer": "Docker Compose"},
+ {"question": "How long should your replies to me be?", "answer": "короткие"},
+ {"question": "On which weekday do we ship new versions?", "answer": "пятницу"},
+ {"question": "What do I write my data analysis scripts in?", "answer": "Python"},
+ {"question": "When should I stop having caffeine?", "answer": "2pm"},
+ {"question": "When do I get up in the morning?", "answer": "6am"},
+ {"question": "How should scheduled jobs behave when they run?", "answer": "silent"}
+]

@@ -1,0 +1,14 @@
+[
+ {"question": "Which editor do I use for coding?", "answer": "Neovim"},
+ {"question": "What is my favorite language?", "answer": "Rust"},
+ {"question": "How do I travel to work, train or car?", "answer": "train"},
+ {"question": "Do I prefer metric or imperial units?", "answer": "metric"},
+ {"question": "Which database did we decide on for the Atlas project?", "answer": "PostgreSQL"},
+ {"question": "What does the project use for local development?", "answer": "Docker Compose"},
+ {"question": "Какие ответы я предпочитаю?", "answer": "короткие"},
+ {"question": "Когда мы решили выпускать релизы?", "answer": "пятницу"},
+ {"question": "我喜欢用什么写数据分析脚本？", "answer": "Python"},
+ {"question": "When do I never drink coffee?", "answer": "after 2pm"},
+ {"question": "What time do I usually wake up?", "answer": "6am"},
+ {"question": "Should cron jobs be silent?", "answer": "silent"}
+]
