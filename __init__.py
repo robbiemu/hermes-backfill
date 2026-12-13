@@ -188,12 +188,15 @@ def _cmd_import(args: argparse.Namespace) -> int:
         try:
             def progress(n: int, total: int, s: engine.SessionPlan) -> None:
                 print(f"  [{n}/{total}] {s.session_id}  {_day(s.started_at)}  {len(s.turns)} turns", flush=True)
-            result = engine.run_import(plan, manager, _mark_done(provider), progress=progress, warnings=warnings)
+            mark_done = _mark_done(provider)
+            result = engine.run_import(plan, manager, mark_done, progress=progress, warnings=warnings)
         finally:
             before_shutdown = len(warnings.records)
             manager.shutdown_all()
             # a shutdown message that reports nothing lost ("abandoning 0 pending ...") is not a loss
             lost = [m for m in warnings.since(before_shutdown) if not re.search(r"\b0 pending\b", m)]
+    if not warnings.since(before_shutdown):
+        result.finish_retry(manager, len(plan.sessions), mark_done)
     if lost and result.unconfirmed:
         # the provider dropped queued writes while shutting down: sessions it never confirmed are not trusted
         rolled_back = result.unconfirmed
@@ -205,7 +208,8 @@ def _cmd_import(args: argparse.Namespace) -> int:
               f"were NOT marked as imported{f' ({kept} confirmed ones were kept)' if kept else ''}. "
               f"Run Backfill again to send them.\n  Provider said: {lost[0][:300]}")
         return 1
-    print(f"\nImported {result.sessions_done} session(s), {result.turns_sent} turn(s) into '{provider}'.")
+    imported_turns = sum(len(s.turns) for s in result.done)
+    print(f"\nImported {result.sessions_done} session(s), {imported_turns} turn(s) into '{provider}'.")
     if result.stopped_early:
         print("Stopped early: " + result.reason)
         return 1

@@ -31,7 +31,7 @@ Hermes already moves your **settings** when a provider changes from a built-in t
 4. Remembers which sessions it has imported, so running it again never imports a session twice.
 5. Optionally measures recall before and after, so you can see the difference as a number.
 
-It works with any memory provider that follows the standard Hermes `MemoryProvider` interface: Hindsight, Honcho, Mem0, Mnemosyne, Holographic, Supermemory and the rest of the catalog. It needs no provider-specific code.
+Backfill replays turns through the standard Hermes `MemoryProvider` interface. For providers such as Hindsight that queue their own writes, it also checks for unfinished work before saving progress.
 
 ## How it works
 
@@ -129,6 +129,7 @@ The dry run tells you how many turns will be sent, so you can try `--limit` on a
 
 ## Known limits
 
+- **Hindsight retries.** If the server doesn't report a version, Hindsight can still save turns using separate document IDs. Backfill keeps checking for write failures in this mode. If a write is still waiting for a retry when a session ends, Backfill stops and lets Hindsight retry during shutdown. A successful synchronous retry counts as imported. If the result is uncertain, the session stays unmarked. Check the bank before replaying it because the server may have received a request that timed out.
 - **Dates.** The Hermes memory interface does not carry a timestamp per turn, so imported memories are stored as of the import date, not the original conversation date. Providers that reason about time (for example "what did I say last month") may misplace them.
 - **Duplicates with the same provider.** If the active provider was already running during some of your past sessions, importing those sessions again creates duplicates. Use `--until` with the date you switched.
 - **Built-in memory files are not changed.** `MEMORY.md` and `USER.md` stay as they are. Backfill only writes to the external provider.
@@ -143,6 +144,16 @@ The dry run tells you how many turns will be sent, so you can try `--limit` on a
 - **Not yet tested:** cloud providers (Mem0, Honcho, Supermemory), a full Hindsight import, and running on macOS or Windows. The code passed Hermes's own Windows check (`scripts/check-windows-footguns.py`), and Hermes sets the console to UTF-8 on every platform.
 
 ## Tested
+
+Run `python tests/test_engine.py` from the repository root for the standalone engine tests.
+
+To test Hindsight, use a Python environment with Hermes's dependencies and the Hindsight client installed. Pass the Hermes checkout and the directory containing the Hindsight plugin's `plugin.yaml`.
+
+```bash
+python -I -B tests/run_hindsight.py /path/to/hermes-agent /path/to/hindsight-integrations/hermes
+```
+
+The test creates a temporary Hermes home and a synthetic session. It runs the Backfill command handler, Hermes memory manager and Hindsight writer with simulated version and write responses. It checks session IDs, turn fingerprints, repeat runs and the database checksum. It needs no server or API key.
 
 `tests/run_e2e.sh` runs against a real Hermes install in a throwaway `HERMES_HOME` with Holographic (`auto_extract: true`):
 
