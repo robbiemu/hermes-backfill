@@ -27,7 +27,7 @@ Hermes already moves your **settings** when a provider changes from a built-in t
 
 1. Reads your past sessions from Hermes's own session database, read-only.
 2. Loads the memory provider that is active in your `config.yaml`.
-3. Replays each past conversation into it, turn by turn, through the same path a live chat uses.
+3. Replays each past conversation through the same provider hooks a live chat uses by default.
 4. Remembers which sessions it has imported, so running it again never imports a session twice.
 5. Optionally measures recall before and after, so you can see the difference as a number.
 
@@ -35,7 +35,7 @@ It works with any memory provider that follows the standard Hermes `MemoryProvid
 
 ## How it works
 
-Backfill doesn't use a special import format. It plays your history back to the provider as if those conversations were happening again.
+The default import plays your history back to the provider as if those conversations were happening again. For long turns, an optional [Hindsight mode](#bounded-hindsight-requests) sends separate synchronous requests.
 
 ```
 state.db (read-only)                     your active memory provider
@@ -78,6 +78,7 @@ Options for `hermes backfill`:
 | `--since YYYY-MM-DD` | all history | Only sessions started on or after this date. |
 | `--until YYYY-MM-DD` | today | Only sessions started before this date. Use the day you switched providers to avoid importing sessions the provider already saw. |
 | `--limit N` | no limit | Import at most N sessions this run. Run again to continue. |
+| `--hindsight-chunk-chars N` | off | Limit each synchronous Hindsight request to N characters of serialized message content. Preview the request count with `--dry-run`. |
 | `--yes` | off | Skip the confirmation prompt (required when not running in a terminal). |
 | `--include-source SOURCE` | none | Also import sessions from a source that is skipped by default, such as `cron`. Repeatable. |
 
@@ -92,6 +93,44 @@ Options for `hermes backfill check`:
 | `--new` | off | Write fresh questions instead of reusing the saved ones. |
 | `--label NAME` | `before` or `after` | Name this run in the saved results. |
 | `--verbose` | off | For each miss, show what the provider returned. |
+
+## Bounded Hindsight requests
+
+A single turn can take several extraction calls. A server or proxy might close the connection before the whole document finishes. With `--hindsight-chunk-chars N`, Backfill sends one text item per synchronous request, waits for confirmation and then moves to the next part. Each part has its own stable document ID. It bypasses the provider's growing session buffer and automatic shutdown retry.
+
+Choose N from the bank's effective `retain_chunk_size`, accounting for strategy overrides. The example uses a bank with a **512-character** limit. The SDK does not discover this value. Use the same profile for preview, import and recovery.
+
+```sh
+hermes backfill --dry-run --limit 1 --hindsight-chunk-chars 512
+# After checking the preview and stopping the gateway
+hermes backfill --limit 1 --hindsight-chunk-chars 512
+```
+
+This option uses private hooks tested with Hermes v0.23.1, the Hindsight provider 1.2.4 and client 1.3.1. It requires one fixed external bank, automatic retention enabled and `retain_async: false`. Embedded mode, bank templates and multiple write banks are unsupported. No server changes are needed for a compatible bank.
+
+Backfill applies Hermes's provider redaction to the turn and its transcript before splitting. It counts Unicode characters in the final content string, including inner JSON syntax and escaping. It preserves session and parent tags, roles and source timestamps, falling back to the session start. It sends only the selected user and assistant text. A part can become visible before the complete turn succeeds. Splitting can reduce context, especially around a question and its answer. Server-side transformations and extraction retries can still cause additional model calls.
+
+### Recovering an interrupted write
+
+This protection starts with your first bounded import. Check for older partial writes in the bank before switching modes. Run `hermes backfill status` to see confirmed progress. Backfill saves a compact record in the profile's plugin state before each request. It keeps IDs, counts and hashes there, without conversation text. It marks the session and original turn fingerprints only after all parts succeed. A changed destination, plan or ceiling cannot silently restart a partial import.
+
+If status shows an **unconfirmed document**, first check the exact document ID, content SHA-256 and outstanding work in the destination bank. A recall miss alone is insufficient because a document may have no facts. Leave the import paused if the outcome is unclear.
+
+- For a verified matching commit, run `hermes backfill resolve-hindsight DOCUMENT_ID --stored`.
+- If processing has settled and the document is verified absent, run `hermes backfill resolve-hindsight DOCUMENT_ID --absent`.
+
+These commands record your finding locally. They do not contact Hindsight. Then rerun the original import with the same options. A verified commit skips that part. Verified absence allows that part to be sent again. If only the final session checkpoint was interrupted, the next invocation finishes that checkpoint and exits without sending anything.
+
+### Offline checks
+
+To check bounded Hindsight replay, use the Python interpreter for Hermes with the Hindsight client installed. The first test needs only the standard library. The second uses a temporary home, the real Hermes manager and the SDK with simulated transport, and blocks network connections.
+
+```sh
+python -I -B tests/test_hindsight_split.py
+python -I -B tests/run_hindsight_chunks.py /path/to/hermes-agent /path/to/hindsight-provider
+```
+
+The integration test covers the six eligible sessions in the seed fixture, an oversized turn, interrupted writes, both recovery decisions, redaction and final ledger repair. These tests do not measure extraction quality or recall.
 
 ## Recall check
 
@@ -179,7 +218,7 @@ Search by meaning (`tests/questions_paraphrased.json`: 12 questions that share n
 | Facts with a vector after import | none | 11/11 |
 | Live chat, "Which code editor do I use?" (2 runs each) | *"Vim."*, *"Visual Studio Code."* (guesses) | *"Neovim."*, *"Neovim."* |
 
-Other providers, with the same 7 seeded sessions and no provider-specific code in Backfill:
+Other providers, with the same 7 seeded sessions and the default Backfill path:
 
 | Provider | How it learns | Recall before → after | Live chat after import |
 |---|---|---|---|
@@ -211,11 +250,11 @@ Backfill tells the provider when each past session starts (`on_session_switch`),
 
 ## Disclosure (catalog rule 13)
 
-- **Reads:** this profile's `state.db` (read-only) and `config.yaml` (to find the active memory provider).
+- **Reads:** this profile's `state.db` (read-only) and `config.yaml` (to find the active memory provider). A bounded Hindsight preview also loads that provider's profile settings through its own configuration helpers.
 - **Sends:** your past conversation turns go to **your active memory provider**, the same data it receives during live chat. If that provider is a cloud service, the turns leave your machine. The dry run and the confirmation prompt name the provider before anything is sent.
-- **Writes:** only its own plugin state: which sessions are imported, a 16-character hash of each sent turn (never its text), when the first import started, and recall-check questions and scores.
+- **Writes:** only its own plugin state: which sessions are imported, a 16-character hash of each sent turn (never its text), when the first import started, and recall-check questions and scores. Hindsight runs use a profile lock in the plugin data directory. Bounded replay also keeps the active session's progress, document ID and hashes there until completion.
 - **LLM use:** `hermes backfill check` writes test questions with your Hermes model through Backfill's own auxiliary slot `auxiliary.backfill_check` (same model as your agent unless you change it; reasoning off by default). The import itself makes no LLM calls of its own.
-- **Network, credentials, telemetry:** Backfill makes no network calls of its own, reads no credentials and sends no telemetry. Any network traffic comes from the memory provider you chose.
+- **Network, credentials, telemetry:** The selected provider handles its own connections and credentials. Backfill sends no telemetry and stores no credentials.
 - **Dependencies:** Python standard library only.
 
 ## Install

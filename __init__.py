@@ -30,16 +30,16 @@ def _sent_turns(provider: str) -> list[str]:
     return list(_CTX.state.get(engine.TURNS_KEY_PREFIX + provider, []) or [])
 
 
-def _mark_done(provider: str):
+def _mark_keys(provider: str):
     done, sent = _imported(provider), _sent_turns(provider)
     seen, seen_turns = set(done), set(sent)
 
-    def mark(session: engine.SessionPlan) -> None:
+    def mark(ids: list[str], keys: list[str]) -> None:
         # every session of a compressed conversation counts as imported, and each sent turn's fingerprint is
         # kept so a later run never sends the same exchange again
-        done.extend(i for i in session.ids if i not in seen)
-        seen.update(session.ids)
-        for key in (engine.turn_key(t) for t in session.turns):
+        done.extend(i for i in ids if i not in seen)
+        seen.update(ids)
+        for key in keys:
             if key not in seen_turns:
                 seen_turns.add(key)
                 sent.append(key)
@@ -47,6 +47,11 @@ def _mark_done(provider: str):
         _CTX.state.set(engine.TURNS_KEY_PREFIX + provider, sent)
         _CTX.state.set("last_run:" + provider, engine.now())
     return mark
+
+
+def _mark_done(provider: str):
+    mark = _mark_keys(provider)
+    return lambda session: mark(session.ids, [engine.turn_key(t) for t in session.turns])
 
 
 def _unmark(provider: str, sessions: list[engine.SessionPlan]) -> None:
@@ -152,7 +157,37 @@ def _live_since(provider: str) -> float | None:
 
 def _cmd_import(args: argparse.Namespace) -> int:
     provider = engine.active_provider_name()
+    ceiling = args.hindsight_chunk_chars
+    if ceiling is not None and (provider != "hindsight" or ceiling < 1):
+        raise BackfillError("--hindsight-chunk-chars requires Hindsight and a positive integer.")
+    if provider == "hindsight" and not args.dry_run:
+        # Take the lock before reading the ledger, so even a competing ordinary
+        # import cannot plan already-sent parts from stale state.
+        with engine.hindsight_lock(_CTX.state):
+            return _import_selected(args, provider)
+    return _import_selected(args, provider)
+
+
+def _import_selected(args: argparse.Namespace, provider: str) -> int:
     started = engine.now()
+    ceiling = args.hindsight_chunk_chars
+    record = None
+    if provider == "hindsight":
+        record = _CTX.state.get(engine.HINDSIGHT_PENDING)
+        if record or ceiling is not None:
+            from . import hindsight_replay
+        if record and not record.get("pending") and record["confirmed"] == record["total"]:
+            if args.dry_run:
+                print("All parts confirmed. A checkpoint update is pending. Dry run: nothing was sent.")
+                return 0
+            # Reconcile a crash during either of the two existing ledger writes.
+            _mark_keys(provider)(record["ids"], record["keys"])
+            _CTX.state.set(engine.HINDSIGHT_PENDING, None)
+            print("Completed the interrupted Hindsight checkpoint. No new requests sent.")
+            return 0
+        if record and ceiling != record["ceiling"]:
+            raise BackfillError(hindsight_replay.describe(record) +
+                                f"\nResume with --hindsight-chunk-chars {record['ceiling']}.")
     plan = engine.build_plan(_session_db(), provider, _imported(provider), since=args.since, until=args.until,
                              limit=args.limit, include_sources=args.include_source or (),
                              live_since=_live_since(provider), sent_turns=_sent_turns(provider))
@@ -160,6 +195,10 @@ def _cmd_import(args: argparse.Namespace) -> int:
     hint = _provider_hint(provider)
     if hint:
         print("\nNote: " + hint)
+    if ceiling is not None:
+        if record and record.get("pending") and not args.dry_run:
+            raise BackfillError(hindsight_replay.describe(record))
+        manifests = hindsight_replay.preview(plan, ceiling, record)
     if args.dry_run or not plan.sessions:
         if args.dry_run:
             print("\nDry run: nothing was sent.")
@@ -180,6 +219,17 @@ def _cmd_import(args: argparse.Namespace) -> int:
             return 1
 
     first_import = _live_since(provider) is None
+    if ceiling is not None:
+        manager = engine.open_manager(provider, session_id="backfill")
+        try:
+            if first_import:
+                _CTX.state.set(engine.LIVE_KEY_PREFIX + provider, started)
+            hindsight_replay.run(manager, plan, ceiling, manifests, _CTX.state, _mark_keys(provider))
+        finally:
+            manager.shutdown_all()
+        print(f"\nImported {len(plan.sessions)} session(s), {plan.turn_count} turn(s) into '{provider}'.")
+        return 0
+
     result = engine.ImportResult()
     with engine.ProviderWarnings(provider) as warnings:
         manager = engine.open_manager(provider, session_id="backfill")
@@ -222,6 +272,11 @@ def _status_text() -> str:
     lines = [f"Target memory provider: {provider}",
              f"Sessions imported: {len(done)}",
              f"Last import: {_dt.datetime.fromtimestamp(last).strftime('%Y-%m-%d %H:%M') if last else 'never'}"]
+    if provider == "hindsight":
+        record = _CTX.state.get(engine.HINDSIGHT_PENDING)
+        if record:
+            from . import hindsight_replay
+            lines.append(hindsight_replay.describe(record))
     try:
         plan = engine.build_plan(_session_db(), provider, done, live_since=_live_since(provider),
                                  sent_turns=_sent_turns(provider))
@@ -291,8 +346,15 @@ def _setup_cli(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--yes", "-y", action="store_true", help="Do not ask for confirmation")
     parser.add_argument("--include-source", action="append", metavar="SOURCE",
                         help="Also import sessions from this source (cron, subagent, ...)")
+    parser.add_argument("--hindsight-chunk-chars", type=int, metavar="N",
+                        help="Send plain text synchronously in separate Hindsight documents of at most N characters")
     subs = parser.add_subparsers(dest="backfill_cmd")
     subs.add_parser("status", help="Show what has been imported and what is left")
+    resolve = subs.add_parser("resolve-hindsight", help="Record a verified document outcome without sending anything")
+    resolve.add_argument("document_id")
+    outcome = resolve.add_mutually_exclusive_group(required=True)
+    outcome.add_argument("--stored", action="store_true", help="Verified committed with matching content")
+    outcome.add_argument("--absent", action="store_true", help="Verified settled without a write")
     check = subs.add_parser("check", help="Score how well the provider recalls your history")
     check.add_argument("--questions", metavar="FILE", help="JSON list of {question, answer} to use")
     check.add_argument("--count", type=int, default=20, help="Questions to generate (default 20)")
@@ -304,11 +366,21 @@ def _setup_cli(parser: argparse.ArgumentParser) -> None:
 def _handle_cli(args: argparse.Namespace) -> int:
     try:
         sub = getattr(args, "backfill_cmd", None)
+        if sub == "resolve-hindsight":
+            from . import hindsight_replay
+            if args.dry_run or engine.active_provider_name() != "hindsight":
+                raise BackfillError("Resolution changes Hindsight checkpoint state and requires the active provider.")
+            with engine.hindsight_lock(_CTX.state):
+                hindsight_replay.resolve(_CTX.state, args.document_id, args.stored)
+            return 0
         if sub == "status":
             return _cmd_status(args)
         if sub == "check":
             return _cmd_check(args)
         return _cmd_import(args)
+    except KeyboardInterrupt:
+        print("Interrupted. Check backfill status before resuming.", file=sys.stderr)
+        return 130
     except BackfillError as exc:
         print(f"backfill: {exc}", file=sys.stderr)
         return 2

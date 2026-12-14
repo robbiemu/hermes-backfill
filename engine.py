@@ -7,7 +7,9 @@ or renamed internal shows up as a clear error instead of a broken plugin.
 
 from __future__ import annotations
 
+import os
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterable, Optional
 
@@ -25,6 +27,7 @@ NOTES_ONLY_PROVIDERS = {
                         "last exchange, so recall of your history will stay low.",
 }
 
+HINDSIGHT_PENDING = "pending:hindsight"
 STATE_KEY_PREFIX = "imported:"  # one PluginState key per provider: imported:<provider>
 CHECK_KEY_PREFIX = "check:"     # last recall-check result per provider
 LIVE_KEY_PREFIX = "live_since:" # when the first import into a provider started
@@ -50,6 +53,7 @@ class SessionPlan:
     turns: list[Turn]
     messages: list[dict[str, Any]]
     ids: list[str] = field(default_factory=list)  # every session of a compressed conversation, root first
+    parent_session_id: str = ""
 
     def __post_init__(self) -> None:
         if not self.ids:
@@ -196,7 +200,8 @@ def build_plan(db: Any, provider: str, imported: Iterable[str], *, since: Option
         if not turns:
             plan.skipped_empty += 1
             continue
-        plan.sessions.append(SessionPlan(sid, source, started, turns, messages, ids=chain))
+        plan.sessions.append(SessionPlan(sid, source, started, turns, messages, ids=chain,
+                                         parent_session_id=row.get("parent_session_id") or ""))
         if limit is not None and len(plan.sessions) >= limit:
             break
     return plan
@@ -212,6 +217,27 @@ def active_provider_name() -> str:
         raise BackfillError("No external memory provider is active. Set one first, for example "
                             "`hermes memory setup holographic`, then run Backfill.")
     return name
+
+
+@contextmanager
+def hindsight_lock(state):
+    """Serialize planning through final checkpoint, including ordinary Hindsight runs."""
+    from hermes_constants import get_hermes_home
+
+    directory = getattr(state, "data_dir", None) or get_hermes_home() / "plugin-data" / "backfill"
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with (directory / ".hindsight-import.lock").open("a+b") as handle:
+        try:
+            if os.name == "nt":
+                import msvcrt
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            raise BackfillError("Cannot acquire the Hindsight import lock. Check for another import.") from exc
+        yield  # Closing the descriptor releases the OS lock even on interruption.
 
 
 def gateway_pid() -> Optional[int]:
