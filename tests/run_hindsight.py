@@ -203,8 +203,10 @@ def main():
         home = Path(tmp).resolve()
         plugins = home / "plugins"
         (plugins / "backfill").mkdir(parents=True)
-        for name in ("__init__.py", "engine.py", "hindsight_support.py", "hindsight_writer.py"):
-            shutil.copyfile(Path(__file__).resolve().parents[1] / name, plugins / "backfill" / name)
+        # Include sibling modules just as an installed plugin does, even when
+        # another feature adds a module that the CLI imports lazily.
+        for module in Path(__file__).resolve().parents[1].glob("*.py"):
+            shutil.copyfile(module, plugins / "backfill" / module.name)
         shutil.copytree(args.hindsight, plugins / "hindsight", ignore=shutil.ignore_patterns(".git", "__pycache__"))
         (home / "config.yaml").write_text("memory:\n  provider: hindsight\n")
         (home / "hindsight").mkdir()
