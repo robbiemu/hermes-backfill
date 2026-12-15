@@ -6,11 +6,12 @@ Registers `hermes backfill` (terminal) and `/backfill` (chat, status only).
 from __future__ import annotations
 
 import argparse
+from collections.abc import Iterable
 import datetime as _dt
 import json
 import re
 import sys
-from typing import Any
+from typing import Any, Callable
 
 from . import engine
 from .engine import BackfillError
@@ -30,11 +31,11 @@ def _sent_turns(provider: str) -> list[str]:
     return list(_CTX.state.get(engine.TURNS_KEY_PREFIX + provider, []) or [])
 
 
-def _mark_keys(provider: str):
+def _mark_keys(provider: str) -> Callable[[list[str], Iterable[str]], None]:
     done, sent = _imported(provider), _sent_turns(provider)
     seen, seen_turns = set(done), set(sent)
 
-    def mark(ids: list[str], keys: list[str]) -> None:
+    def remember(ids: list[str], keys: Iterable[str]) -> None:
         # every session of a compressed conversation counts as imported, and each sent turn's fingerprint is
         # kept so a later run never sends the same exchange again
         done.extend(i for i in ids if i not in seen)
@@ -46,12 +47,16 @@ def _mark_keys(provider: str):
         _CTX.state.set(engine.STATE_KEY_PREFIX + provider, done)
         _CTX.state.set(engine.TURNS_KEY_PREFIX + provider, sent)
         _CTX.state.set("last_run:" + provider, engine.now())
+    return remember
+
+
+def _mark_done(provider: str) -> Callable[[engine.SessionPlan], None]:
+    mark_keys = _mark_keys(provider)
+
+    def mark(session: engine.SessionPlan) -> None:
+        mark_keys(session.ids, (engine.turn_key(t) for t in session.turns))
+
     return mark
-
-
-def _mark_done(provider: str):
-    mark = _mark_keys(provider)
-    return lambda session: mark(session.ids, [engine.turn_key(t) for t in session.turns])
 
 
 def _unmark(provider: str, sessions: list[engine.SessionPlan]) -> None:
@@ -155,39 +160,62 @@ def _live_since(provider: str) -> float | None:
     return _CTX.state.get(engine.LIVE_KEY_PREFIX + provider)
 
 
+def _print_imported(provider: str, sessions: int, turns: int) -> None:
+    print(f"\nImported {sessions} session(s), {turns} turn(s) into '{provider}'.")
+
+
+def _run_bounded(plan: engine.Plan, ceiling: int, preview, started: float) -> int:
+    from . import hindsight_replay
+
+    def progress(n: int, part: int, total: int) -> None:
+        print(f"[{n}/{len(plan.sessions)}] Hindsight part {part}/{total}", flush=True)
+
+    def start() -> None:
+        if _live_since(plan.provider) is None:
+            _CTX.state.set(engine.LIVE_KEY_PREFIX + plan.provider, started)
+
+    with engine.import_manager(plan.provider) as (manager, _):
+        hindsight_replay.run(manager, plan, ceiling, preview, _CTX.state, start, _mark_done(plan.provider), progress)
+    _print_imported(plan.provider, len(plan.sessions), plan.turn_count)
+    return 0
+
+
 def _cmd_import(args: argparse.Namespace) -> int:
     provider = engine.active_provider_name()
-    ceiling = args.hindsight_chunk_chars
+    ceiling = getattr(args, "hindsight_chunk_chars", None)
     if ceiling is not None and (provider != "hindsight" or ceiling < 1):
         raise BackfillError("--hindsight-chunk-chars requires Hindsight and a positive integer.")
-    if provider == "hindsight" and not args.dry_run:
-        # Take the lock before reading the ledger, so even a competing ordinary
-        # import cannot plan already-sent parts from stale state.
-        with engine.hindsight_lock(_CTX.state):
-            return _import_selected(args, provider)
-    return _import_selected(args, provider)
+    if provider != "hindsight":
+        return _import_selected(args, provider, ceiling)
+
+    from . import hindsight_checkpoint
+    try:
+        if args.dry_run:
+            return _import_selected(args, provider, ceiling)
+        # Ordinary and bounded imports must see the same ledger before planning.
+        with hindsight_checkpoint.lock(_CTX.state):
+            return _import_selected(args, provider, ceiling)
+    except KeyboardInterrupt:
+        if ceiling is None:
+            raise
+        print("Interrupted. Check backfill status before resuming.", file=sys.stderr)
+        return 130
 
 
-def _import_selected(args: argparse.Namespace, provider: str) -> int:
+def _import_selected(args: argparse.Namespace, provider: str, ceiling: int | None) -> int:
     started = engine.now()
-    ceiling = args.hindsight_chunk_chars
     record = None
     if provider == "hindsight":
-        record = _CTX.state.get(engine.HINDSIGHT_PENDING)
+        from . import hindsight_checkpoint
+        record = hindsight_checkpoint.read(_CTX.state)
         if record or ceiling is not None:
             from . import hindsight_replay
-        if record and not record.get("pending") and record["confirmed"] == record["total"]:
-            if args.dry_run:
-                print("All parts confirmed. A checkpoint update is pending. Dry run: nothing was sent.")
+        if record:
+            message = hindsight_replay.preflight(record, _CTX.state, ceiling, args.dry_run, _session_db,
+                                                  _mark_keys(provider))
+            if message:
+                print(message)
                 return 0
-            # Reconcile a crash during either of the two existing ledger writes.
-            _mark_keys(provider)(record["ids"], record["keys"])
-            _CTX.state.set(engine.HINDSIGHT_PENDING, None)
-            print("Completed the interrupted Hindsight checkpoint. No new requests sent.")
-            return 0
-        if record and ceiling != record["ceiling"]:
-            raise BackfillError(hindsight_replay.describe(record) +
-                                f"\nResume with --hindsight-chunk-chars {record['ceiling']}.")
     plan = engine.build_plan(_session_db(), provider, _imported(provider), since=args.since, until=args.until,
                              limit=args.limit, include_sources=args.include_source or (),
                              live_since=_live_since(provider), sent_turns=_sent_turns(provider))
@@ -196,9 +224,10 @@ def _import_selected(args: argparse.Namespace, provider: str) -> int:
     if hint:
         print("\nNote: " + hint)
     if ceiling is not None:
-        if record and record.get("pending") and not args.dry_run:
-            raise BackfillError(hindsight_replay.describe(record))
-        manifests = hindsight_replay.preview(plan, ceiling, record)
+        preview = hindsight_replay.preview(plan, ceiling, record)
+        print(f"Hindsight requests: {preview.requests} remaining, one item at a time, up to {ceiling} characters each")
+        if record:
+            print(hindsight_checkpoint.describe(record))
     if args.dry_run or not plan.sessions:
         if args.dry_run:
             print("\nDry run: nothing was sent.")
@@ -218,18 +247,10 @@ def _import_selected(args: argparse.Namespace, provider: str) -> int:
             print("Cancelled.")
             return 1
 
-    first_import = _live_since(provider) is None
     if ceiling is not None:
-        manager = engine.open_manager(provider, session_id="backfill")
-        try:
-            if first_import:
-                _CTX.state.set(engine.LIVE_KEY_PREFIX + provider, started)
-            hindsight_replay.run(manager, plan, ceiling, manifests, _CTX.state, _mark_keys(provider))
-        finally:
-            manager.shutdown_all()
-        print(f"\nImported {len(plan.sessions)} session(s), {plan.turn_count} turn(s) into '{provider}'.")
-        return 0
+        return _run_bounded(plan, ceiling, preview, started)
 
+    first_import = _live_since(provider) is None
     result = engine.ImportResult()
     with engine.ProviderWarnings(provider) as warnings:
         manager = engine.open_manager(provider, session_id="backfill")
@@ -255,7 +276,7 @@ def _import_selected(args: argparse.Namespace, provider: str) -> int:
               f"were NOT marked as imported{f' ({kept} confirmed ones were kept)' if kept else ''}. "
               f"Run Backfill again to send them.\n  Provider said: {lost[0][:300]}")
         return 1
-    print(f"\nImported {result.sessions_done} session(s), {result.turns_sent} turn(s) into '{provider}'.")
+    _print_imported(provider, result.sessions_done, result.turns_sent)
     if result.stopped_early:
         print("Stopped early: " + result.reason)
         return 1
@@ -273,10 +294,13 @@ def _status_text() -> str:
              f"Sessions imported: {len(done)}",
              f"Last import: {_dt.datetime.fromtimestamp(last).strftime('%Y-%m-%d %H:%M') if last else 'never'}"]
     if provider == "hindsight":
-        record = _CTX.state.get(engine.HINDSIGHT_PENDING)
-        if record:
-            from . import hindsight_replay
-            lines.append(hindsight_replay.describe(record))
+        from . import hindsight_checkpoint
+        try:
+            record = hindsight_checkpoint.read(_CTX.state)
+            if record:
+                lines.append(hindsight_checkpoint.describe(record))
+        except BackfillError as exc:
+            lines.append(str(exc))
     try:
         plan = engine.build_plan(_session_db(), provider, done, live_since=_live_since(provider),
                                  sent_turns=_sent_turns(provider))
@@ -370,17 +394,14 @@ def _handle_cli(args: argparse.Namespace) -> int:
             from . import hindsight_replay
             if args.dry_run or engine.active_provider_name() != "hindsight":
                 raise BackfillError("Resolution changes Hindsight checkpoint state and requires the active provider.")
-            with engine.hindsight_lock(_CTX.state):
-                hindsight_replay.resolve(_CTX.state, args.document_id, args.stored)
+            hindsight_replay.resolve(_CTX.state, args.document_id, args.stored, _session_db)
+            print("Resolution recorded. No request sent. Resume the same chunked import.")
             return 0
         if sub == "status":
             return _cmd_status(args)
         if sub == "check":
             return _cmd_check(args)
         return _cmd_import(args)
-    except KeyboardInterrupt:
-        print("Interrupted. Check backfill status before resuming.", file=sys.stderr)
-        return 130
     except BackfillError as exc:
         print(f"backfill: {exc}", file=sys.stderr)
         return 2

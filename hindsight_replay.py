@@ -7,23 +7,19 @@ prefix on switch and retry ambiguous synchronous writes during shutdown.
 
 from __future__ import annotations
 
-import hashlib
 import json
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from typing import Callable, Iterator
 
-from . import engine
+from . import engine, hindsight_checkpoint as checkpoint
+from .hindsight_adapter import Adapter
+from .hindsight_checkpoint import digest
 from .engine import BackfillError
-
-KEY = engine.HINDSIGHT_PENDING
 
 
 def _encode(messages):
     return json.dumps(messages, ensure_ascii=False)
-
-
-def _digest(value):
-    return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
 
 def split(messages, ceiling):
@@ -79,35 +75,6 @@ def _when(turn, role, fallback):
         raise BackfillError("Invalid Hindsight source timestamp.") from exc
 
 
-def _validate(provider):
-    if (getattr(provider, "_mode", None) not in ("local_external", "cloud")
-            or getattr(provider, "_retain_async", None) is not False
-            or getattr(provider, "_auto_retain", None) is not True
-            or getattr(provider, "_bank_source", None) != "bank_id"
-            or not getattr(provider, "_bank_id", None)
-            or getattr(provider, "_write_bank_ids", None) != [provider._bank_id]
-            or not all(callable(getattr(provider, name, None)) for name in (
-                "_build_turn_messages", "_build_metadata", "_build_retain_kwargs", "_retain_batch"))):
-        raise BackfillError("Chunked replay requires a compatible Hindsight provider, one fixed external bank, "
-                            "auto_retain enabled and retain_async false.")
-
-
-def preview_provider():
-    """Read the installed provider's settings without initializing a manager, SDK client or daemon."""
-    try:
-        from plugins.memory import import_provider_module
-        mod = import_provider_module("hindsight")
-        cfg = mod._load_config()
-        provider = mod.HindsightMemoryProvider()
-        provider._mode = cfg.get("mode", "cloud")
-        provider._apply_connection_settings(cfg)
-        provider._apply_retain_settings(cfg)
-        _validate(provider)
-        return provider
-    except (AttributeError, ImportError, TypeError) as exc:
-        raise BackfillError("Installed Hindsight provider lacks the chunked import interface.") from exc
-
-
 @dataclass(frozen=True)
 class Part:
     turn: int
@@ -116,128 +83,109 @@ class Part:
     timestamp: str
 
 
-def _parts(provider, session, ceiling):
-    # Preserve MemoryManager.sync_all's transcript-aware sanitization *before*
-    # splitting. A secret may span parts or be identified only in a tool result.
-    try:
-        from agent.memory_manager import MemoryManager, _redact_for_provider
-        strip = MemoryManager._strip_skill_scaffolding
-    except (AttributeError, ImportError) as exc:
-        raise BackfillError("Chunked replay requires Hermes's provider redaction hooks.") from exc
-
+def _parts(adapter: Adapter, session: engine.SessionPlan, ceiling: int) -> Iterator[Part]:
     for index, turn in enumerate(session.turns, 1):
-        user = strip(turn.user)
-        if not user:
-            raise BackfillError("Hermes excluded a user turn. No Hindsight checkpoint was advanced.")
-        user, answer, _ = _redact_for_provider(user, turn.assistant, turn.messages)
-        messages = provider._build_turn_messages(user, answer)
-        if [m.get("role") for m in messages] != ["user", "assistant"]:
-            raise BackfillError("Unsupported Hindsight message layout.")
+        messages = adapter.messages(turn)
         for message in messages:
             message["timestamp"] = _when(turn, message["role"], session.started_at)
         for group in split(messages, ceiling):
             yield Part(index, _encode(group), len(group), group[0]["timestamp"])
 
 
-def _manifest(provider, session, ceiling, parts):
-    # The changing audit clock is not part of document identity. Freeze the
-    # entire plan so a revised partition cannot reuse a different part's ID.
-    from hermes_constants import get_hermes_home
-
-    scope = ["backfill-v1", str(get_hermes_home().resolve()), provider._api_url, provider._bank_id,
-             provider._retain_source, provider._retain_context, provider._retain_tags,
-             provider._observation_scopes, provider._retain_strategy, session.ids,
-             session.source, session.parent_session_id, ceiling, [engine.turn_key(t) for t in session.turns]]
-    return _digest(_encode([scope, [[p.turn, _digest(p.content)] for p in parts]]))
+def _manifest(adapter: Adapter, session: engine.SessionPlan, ceiling: int, parts: list[Part]) -> str:
+    # Keep the original byte representation so existing checkpoints and document IDs still work.
+    scope = adapter.scope() + [session.ids, session.source, session.parent_session_id, ceiling,
+                               [engine.turn_key(t) for t in session.turns]]
+    return digest(_encode([scope, [[p.turn, digest(p.content)] for p in parts]]))
 
 
-def describe(record):
-    text = f"Hindsight progress: {record['confirmed']}/{record['total']} parts confirmed"
-    if record.get("pending"):
-        text += (f"\nUnconfirmed document: {record['pending']}\nContent SHA-256: {record['sha256']}"
-                 "\nCheck the document in the bank before using 'backfill resolve-hindsight'.")
-    return text
+def _verify_destination(record: dict, state, session_db) -> None:
+    """Repair and resolution can bypass planning, so verify their destination independently."""
+    adapter = Adapter.preview()
+    if "destination" in record:
+        if record["destination"] == digest(_encode(adapter.scope())):
+            return
+    else:
+        # Legacy state binds the destination only in the manifest. Rebuild this
+        # root alone, ignoring any of its own partially saved session/turn keys.
+        sent = set(state.get(engine.TURNS_KEY_PREFIX + "hindsight") or ()) - set(record["keys"])
+        plan = engine.build_plan(session_db(), "hindsight", (), sent_turns=sent,
+                                 include_sources=engine.DEFAULT_SKIP_SOURCES, only_session=record["ids"][0])
+        if plan.sessions and plan.sessions[0].ids == record["ids"]:
+            session = plan.sessions[0]
+            parts = list(_parts(adapter, session, record["ceiling"]))
+            if (_manifest(adapter, session, record["ceiling"], parts) == record["plan"]
+                    and [engine.turn_key(t) for t in session.turns] == record["keys"]
+                    and len(parts) == record["total"]):
+                return
+    raise BackfillError("Hindsight checkpoint mismatch. Restore the original profile, bank and settings.")
 
 
-def preview(plan, ceiling, record):
-    """Return per-session digests and counts. Discard serialized content after each session."""
+def preflight(record: dict, state, ceiling: int | None, dry_run: bool, session_db, mark_keys) -> str | None:
+    if record["confirmed"] == record["total"]:
+        _verify_destination(record, state, session_db)
+        if dry_run:
+            return checkpoint.describe(record) + " Dry run: nothing was sent."
+        checkpoint.repair(state, record, mark_keys)
+        return "Completed the interrupted Hindsight checkpoint. No new requests sent."
+    checkpoint.check_selection(record, ceiling, dry_run)
+    return None
+
+
+def resolve(state, doc: str, stored: bool, session_db) -> None:
+    with checkpoint.lock(state):
+        record = checkpoint.read(state)
+        if not record or not doc or record["pending"] != doc:
+            raise BackfillError("Document ID does not match the unresolved Hindsight write.")
+        _verify_destination(record, state, session_db)
+        checkpoint.resolve(state, record, stored)
+
+
+@dataclass(frozen=True)
+class Preview:
+    manifests: tuple[str, ...]
+    requests: int
+
+
+def preview(plan: engine.Plan, ceiling: int, record: dict | None) -> Preview:
+    """Discard serialized content after each session."""
     if not plan.sessions and not record:
-        return []
-    provider = preview_provider()
+        return Preview((), 0)
+    adapter = Adapter.preview()
     manifests = []
     requests = 0
     for session in plan.sessions:
-        parts = list(_parts(provider, session, ceiling))
-        manifests.append(_manifest(provider, session, ceiling, parts))
+        parts = list(_parts(adapter, session, ceiling))
+        manifests.append(_manifest(adapter, session, ceiling, parts))
         requests += len(parts)
     if record:
         if not manifests or manifests[0] != record["plan"]:
             raise BackfillError("Unfinished Hindsight session. Resume with the original selection, bank and chunk limit.")
         requests -= record["confirmed"]
-    print(f"Hindsight requests: {requests} remaining, one item at a time, up to {ceiling} characters each")
-    if record:
-        print(describe(record))
-    return manifests
+    return Preview(tuple(manifests), requests)
 
 
-def resolve(state, doc, stored):
-    """Manual reconciliation of an ambiguous POST. Never contacts Hindsight."""
-    record = state.get(KEY)
-    if not record or not doc or record.get("pending") != doc:
-        raise BackfillError("Document ID does not match the unresolved Hindsight write.")
-    state.set(KEY, {**record, "confirmed": record["confirmed"] + int(stored), "pending": None})
-    print("Resolution recorded. No request sent. Resume the same chunked import.")
-
-
-def _send(provider, session, part, ordinal, total, doc):
-    metadata = provider._build_metadata(message_count=part.messages, turn_index=part.turn)
-    metadata.update(session_id=session.session_id, platform=session.source, backfill_part=str(ordinal),
-                    backfill_parts=str(total), backfill_sha256=_digest(part.content))
-    tags = [f"session:{session.session_id}"]
-    if session.parent_session_id and session.parent_session_id != session.session_id:
-        tags.append(f"parent:{session.parent_session_id}")
-    item = provider._build_retain_kwargs(part.content, metadata=metadata, context=provider._retain_context,
-                                         tags=tags, occurred_at=part.timestamp)
-    if item.get("content") != part.content or item.get("document_id") or item.get("update_mode"):
-        raise BackfillError("Unexpected Hindsight item encoding.")
-    response = provider._retain_batch(item, bank_id=provider._bank_id, document_id=doc, retain_async=False)
-    if not (response.success is True and response.bank_id == provider._bank_id
-            and response.items_count == 1 and response.var_async is False
-            and not response.operation_id and not response.operation_ids):
-        raise BackfillError("Unexpected Hindsight acknowledgement.")
-
-
-def run(manager, plan, ceiling, manifests, state, mark):
-    provider = next((p for p in manager.providers if p.name == "hindsight"), None)
-    _validate(provider)
-    if (not callable(getattr(manager, "_owner_allows", None))
-            or not callable(getattr(manager, "_fork_turn_hooks_suppressed", None))
-            or manager._fork_turn_hooks_suppressed() or not manager._owner_allows("sync_turn")):
-        raise BackfillError("Hermes did not authorize this profile to sync turns.")
-    for n, (session, manifest) in enumerate(zip(plan.sessions, manifests, strict=True), 1):
-        parts = list(_parts(provider, session, ceiling))
-        if _manifest(provider, session, ceiling, parts) != manifest:
+def run(manager, plan: engine.Plan, ceiling: int, expected: Preview, state, start: Callable[[], None],
+        mark_done: Callable[[engine.SessionPlan], None], progress: Callable[[int, int, int], None]) -> None:
+    adapter = Adapter.live(manager)
+    for n, (session, manifest) in enumerate(zip(plan.sessions, expected.manifests, strict=True), 1):
+        parts = list(_parts(adapter, session, ceiling))
+        if _manifest(adapter, session, ceiling, parts) != manifest:
             raise BackfillError("Hindsight destination or content changed after preview.")
-        record = state.get(KEY) or {
-            "plan": manifest, "ids": session.ids, "keys": [engine.turn_key(turn) for turn in session.turns],
-            "confirmed": 0, "total": len(parts), "ceiling": ceiling, "pending": None,
-        }
-        if (record["plan"] != manifest or record["total"] != len(parts) or record.get("pending")
-                or not 0 <= record["confirmed"] <= len(parts)):
-            raise BackfillError(describe(record))
-        for i in range(record["confirmed"], len(parts)):
-            doc = "backfill-" + _digest(f"{manifest}:{i}")
-            print(f"[{n}/{len(plan.sessions)}] Hindsight part {i + 1}/{len(parts)}", flush=True)
-            # A process death between POST and local acknowledgement must block a blind retry.
-            record = {**record, "pending": doc, "sha256": _digest(parts[i].content)}
-            state.set(KEY, record)
+        journal = checkpoint.Progress(state, session, manifest, digest(_encode(adapter.scope())), ceiling, len(parts))
+        first = journal.record["confirmed"]
+        for i in range(first, len(parts)):
+            part = parts[i]
+            item = adapter.prepare(session, part, i + 1, len(parts))
+            progress(n, i + 1, len(parts))
+            if n == 1 and i == first:
+                start()
+            doc = journal.begin(part.content)
             try:
-                _send(provider, session, parts[i], i + 1, len(parts), doc)
+                adapter.send(item, doc)
             except Exception as exc:
-                # Server errors can contain a copy of the request or credentials.
+                # The response may contain credentials or a copy of the request.
                 raise BackfillError(f"Hindsight write not confirmed ({type(exc).__name__}).\n"
-                                    + describe(record)) from None
-            record = {**record, "pending": None, "confirmed": i + 1}
-            state.set(KEY, record)
-        mark(record["ids"], record["keys"])
-        state.set(KEY, None)
+                                    + checkpoint.describe(journal.record)) from None
+            journal.confirm()
+        journal.finish(mark_done)

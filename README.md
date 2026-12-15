@@ -25,13 +25,15 @@ Hermes already moves your **settings** when a provider changes from a built-in t
 
 ## What it does
 
+The default command follows these steps.
+
 1. Reads your past sessions from Hermes's own session database, read-only.
 2. Loads the memory provider that is active in your `config.yaml`.
-3. Replays each past conversation through the same provider hooks a live chat uses by default.
-4. Remembers which sessions it has imported, so running it again never imports a session twice.
+3. Replays each past conversation into it, turn by turn, through the same path a live chat uses.
+4. Records completed sessions so a later run can skip them.
 5. Optionally measures recall before and after, so you can see the difference as a number.
 
-It works with any memory provider that follows the standard Hermes `MemoryProvider` interface: Hindsight, Honcho, Mem0, Mnemosyne, Holographic, Supermemory and the rest of the catalog. It needs no provider-specific code.
+Backfill replays turns through the standard Hermes `MemoryProvider` interface. For providers such as Hindsight that queue their own writes, it also checks for unfinished work before saving progress.
 
 ## How it works
 
@@ -114,23 +116,29 @@ Backfill applies Hermes's provider redaction to the turn and its transcript befo
 
 This protection starts with your first bounded import. Check for older partial writes in the bank before switching modes. Run `hermes backfill status` to see confirmed progress. Backfill saves a compact record in the profile's plugin state before each request. It keeps IDs, counts and hashes there, without conversation text. It marks the session and original turn fingerprints only after all parts succeed. A changed destination, plan or ceiling cannot silently restart a partial import.
 
+Local request preparation finishes before the in-flight record is written. If preparation fails, fix the local error and resume with the original command. If the actual retain call starts and the acknowledgement is missing or inconsistent, Backfill stops for verification. Both ordinary and bounded imports take the same profile lock before reading progress.
+
 If status shows an **unconfirmed document**, first check the exact document ID, content SHA-256 and outstanding work in the destination bank. A recall miss alone is insufficient because a document may have no facts. Leave the import paused if the outcome is unclear.
 
 - For a verified matching commit, run `hermes backfill resolve-hindsight DOCUMENT_ID --stored`.
 - If processing has settled and the document is verified absent, run `hermes backfill resolve-hindsight DOCUMENT_ID --absent`.
 
-These commands record your finding locally. They do not contact Hindsight. Then rerun the original import with the same options. A verified commit skips that part. Verified absence allows that part to be sent again. If only the final session checkpoint was interrupted, the next invocation finishes that checkpoint and exits without sending anything.
+These commands record your finding locally. They do not contact Hindsight. Then rerun the original import with the same options. A verified commit skips that part. Verified absence allows that part to be sent again.
+
+If only the final session checkpoint was interrupted, the next import verifies the destination, finishes that checkpoint and exits without sending anything. A dry run only reports the pending repair. Recovery checks a hash of the original profile, endpoint, bank and retain settings. For older checkpoints without a separate destination hash, Backfill reconstructs just the recorded session from read-only history and requires an exact match. This keeps an earlier copy outside the original selection from interfering with recovery.
 
 ### Offline checks
 
-To check bounded Hindsight replay, use the Python interpreter for Hermes with the Hindsight client installed. The first test needs only the standard library. The second uses a temporary home, the real Hermes manager and the SDK with simulated transport, and blocks network connections.
+To check bounded Hindsight replay, use the Python interpreter for Hermes with the Hindsight client installed. The first three tests use the standard library. The last uses a temporary home, the real Hermes manager and the SDK with simulated transport, and blocks network connections.
 
 ```sh
+python -I -B tests/test_engine.py
+python -I -B tests/test_checkpoints.py
 python -I -B tests/test_hindsight_split.py
 python -I -B tests/run_hindsight_chunks.py /path/to/hermes-agent /path/to/hindsight-provider
 ```
 
-The integration test covers the six eligible sessions in the seed fixture, an oversized turn, interrupted writes, both recovery decisions, redaction and final ledger repair. These tests do not measure extraction quality or recall.
+The integration test covers the six eligible sessions in the seed fixture, an oversized turn, denied authorization, failed initialization, local preparation failures, interrupted writes, both recovery decisions, redaction and destination checks during final ledger repair. These tests do not measure extraction quality or recall.
 
 ## Recall check
 
@@ -169,17 +177,18 @@ The dry run tells you how many turns will be sent, so you can try `--limit` on a
 ## Known limits
 
 - **Dates.** The Hermes memory interface does not carry a timestamp per turn, so imported memories are stored as of the import date, not the original conversation date. Providers that reason about time (for example "what did I say last month") may misplace them.
+- **Bounded Hindsight dates.** This optional path uses each message’s original timestamp when available and falls back to the session start.
 - **Duplicates with the same provider.** If the active provider was already running during some of your past sessions, importing those sessions again creates duplicates. Use `--until` with the date you switched.
 - **Built-in memory files are not changed.** `MEMORY.md` and `USER.md` stay as they are. Backfill only writes to the external provider.
 - **Provider behaviour varies.** Each provider decides what to keep from a replayed conversation. Some keep everything, some extract only facts, and some may treat old turns differently than live ones.
 - **Recall depends on the provider's search.** By default Holographic matches words: "which code editor do I use?" does not find "I use Neovim for all my coding". In Backfill's test, questions worded differently from the original messages scored 0/12 by words alone and 11/12 with Holographic's search by meaning on (the miss is the skipped cron session). Turn it on before importing, so each fact gets its vector as it is stored; the dry run prints the commands. Two practical points from testing with a local embedding server: keep the model loaded (`keep_alive -1` in Ollama), because Holographic waits at most a few seconds per call and a cold model times out; and on a store with fewer than 20 facts, set `embedding_min_score` (0.4 worked), because below that size Holographic offers a fact by meaning only above that score. `hermes backfill check --verbose` shows what came back for each miss.
 - **One question about several things is harder.** With a 4B model, "which editor, which database and what wake-up time?" in one message was answered only partly, even with search by meaning on. The same facts asked one at a time were answered correctly every time. Larger models do better here.
-- **Two private Hermes imports.** Loading a provider by name uses `plugins.memory.load_memory_provider`, and skipping context-compaction summaries uses `agent.context_compressor.is_compaction_summary_message`. Neither is on the public plugin API list, so `hermes plugins validate` reports a warning for each, not a failure. Everything else uses public modules (`hermes_state`, `agent.memory_manager`, `hermes_cli.config`, `gateway.status`).
+- **Private Hermes hooks.** The default path imports `plugins.memory.load_memory_provider` and `agent.context_compressor.is_compaction_summary_message`. Bounded Hindsight also imports `plugins.memory.import_provider_module` and `agent.memory_manager._redact_for_provider`. Hermes flags these imports during validation. Check compatibility after upgrades, including the private Hindsight methods used to construct and send requests.
 - **Providers that do not learn from conversations gain little.** Some providers store only notes the agent writes on purpose. Birkin Mnemosyne, for example, keeps such notes plus an opt-in handoff of each session's last exchange, so a replay cannot teach it your history. The dry run says so for known cases.
 - **Provider scope settings decide what a new chat can see.** Mnemosyne, by default, recalls a memory only inside the conversation it came from, so imported history (like any memory from another chat) does not reach a new chat until you set `memory.mnemosyne.default_scope global`. Mnemosyne also consolidates working memories only once they are about 3.5 days old, and imported memories carry the import date (see Dates).
 - **The provider decides what it extracts.** Cognition, for example, recognises English phrasing only, so the Russian and Chinese facts in the test were not stored.
 - **LLM-backed providers are slow on small local models.** Hindsight runs several model calls per stored turn. With a 4B local model one session took several minutes, so a large import needs a hosted model or patience; Backfill resumes where it stopped. Hindsight's local mode also refuses a home folder other users can read (its settings file must be owner-only).
-- **Not yet tested:** cloud providers (Mem0, Honcho, Supermemory), a full Hindsight import, and running on macOS or Windows. The code passed Hermes's own Windows check (`scripts/check-windows-footguns.py`), and Hermes sets the console to UTF-8 on every platform.
+- **Test coverage.** The original recall tests did not cover Mem0, Honcho, Supermemory, a full embedded Hindsight import, macOS or Windows. A separate bounded import on macOS verified storage in an external Hindsight bank. Recall across split turns remains unmeasured. The Windows compatibility check (`scripts/check-windows-footguns.py`) passed. A Windows runtime test is still outstanding.
 
 ## Tested
 
@@ -187,7 +196,7 @@ The dry run tells you how many turns will be sent, so you can try `--limit` on a
 
 | Check | Result |
 |---|---|
-| `hermes plugins validate` | passed, security scan `safe`, 2 private-import warnings |
+| `hermes plugins validate` | passed, security scan `safe`, 2 private imports in the original test |
 | Recall before import | 0/12 |
 | Dry run | 6 sessions, 12 turns, 1 cron session skipped |
 | `--limit 2`, then a second run | 2 sessions, then the remaining 4 (resume works) |
