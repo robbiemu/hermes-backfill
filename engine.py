@@ -8,6 +8,7 @@ or renamed internal shows up as a clear error instead of a broken plugin.
 from __future__ import annotations
 
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterable, Optional
 
@@ -245,17 +246,38 @@ def open_manager(provider_name: str, session_id: str) -> Any:
     if not any(p.name == provider_name for p in manager.providers):
         raise BackfillError(f"Hermes refused to register provider '{provider_name}'. See agent.log.")
     # agent_context="primary": providers skip writes for cron/subagent/flush contexts.
-    manager.initialize_all(session_id, platform="cli", hermes_home=str(get_hermes_home()),
-                           agent_context="primary")
+    kwargs = dict(platform="cli", hermes_home=str(get_hermes_home()), agent_context="primary")
+    if provider_name == "hindsight" and session_id == "backfill":
+        from . import hindsight_support
+        try:
+            hindsight_support.initialize(manager, provider, session_id, **kwargs)
+        except BaseException:
+            manager.shutdown_all()
+            raise
+    else:
+        manager.initialize_all(session_id, **kwargs)
     return manager
+
+
+@contextmanager
+def import_manager(provider: str):
+    """Own one import manager through shutdown, including failures while writing a checkpoint."""
+    with ProviderWarnings(provider) as warnings:
+        manager = open_manager(provider, session_id="backfill")
+        try:
+            yield manager, warnings
+        finally:
+            start = len(warnings.records)
+            manager.shutdown_all()
+            warnings.shutdown = warnings.since(start)
 
 
 # ── provider problems ────────────────────────────────────────────────────────
 
 import re as _re
 
-# A retry notice alone doesn't establish a loss. Hindsight can still have a retry
-# waiting after its writer queue drains, so check the backlog before marking.
+# Warnings that announce the provider's own retry ("retain failed (attempt 1), will resend it with the next
+# retain") are not losses: the drain wait below covers the retry.
 RETRY_PATTERN = _re.compile(r"will (resend|retry)|retrying|\bwill be retried\b", _re.IGNORECASE)
 
 class ProviderWarnings:
@@ -270,8 +292,11 @@ class ProviderWarnings:
     def __init__(self, provider_name: str):
         import logging
         self.records: list[str] = []
+        self.shutdown: list[str] = []
         key = provider_name.lower().replace("-", "_")
         watcher = self
+        if key == "hindsight":
+            from .hindsight_writer import is_notice
 
         class _Handler(logging.Handler):
             def emit(self, record: logging.LogRecord) -> None:
@@ -281,19 +306,12 @@ class ProviderWarnings:
                         message = record.getMessage()
                     except Exception:  # noqa: BLE001
                         message = str(record.msg)
-                    if record.levelno == logging.WARNING and key == "hindsight" and key in name:
-                        # The first retain probes append support. A server without a version
-                        # endpoint uses separate document IDs and can still store the turn.
-                        if (record.funcName == "_check_api_supports_update_mode_append"
-                                and "Falling back to per-process document_id" in message):
-                            return
-                        # Don't mistake retry-related text in a terminal error for a retry.
-                        if (record.funcName == "_run_retains" and message.startswith("Hindsight retain failed (attempt ")
-                                and "will resend it with the next retain" in message):
-                            return
-                    elif record.levelno == logging.WARNING and key != "hindsight" and RETRY_PATTERN.search(message):
-                        return
-                    watcher.records.append(message)
+                    if key == "hindsight":
+                        if not is_notice(record, message):
+                            # Provider exceptions can include request or response bodies.
+                            watcher.records.append("Hindsight reported a problem. Check the bank before retrying.")
+                    elif not RETRY_PATTERN.search(message):
+                        watcher.records.append(message)
 
         self._handler = _Handler(level=logging.WARNING)
         self._logging = logging
@@ -325,11 +343,6 @@ def provider_drain(manager: Any) -> Optional[Callable[[float], bool]]:
     return None
 
 
-def _hindsight_provider(manager: Any) -> Any:
-    providers = getattr(manager, "providers", None) or []
-    return next((p for p in providers if getattr(p, "name", None) == "hindsight"), None)
-
-
 # ── import ───────────────────────────────────────────────────────────────────
 
 @dataclass
@@ -340,34 +353,11 @@ class ImportResult:
     reason: str = ""
     done: list[SessionPlan] = field(default_factory=list)  # marked imported in this run
     confirmed: list[SessionPlan] = field(default_factory=list)  # ...whose writes the provider confirmed stored
-    pending_retry: Optional[SessionPlan] = None
 
     @property
     def unconfirmed(self) -> list[SessionPlan]:
         ok = {id(s) for s in self.confirmed}
         return [s for s in self.done if id(s) not in ok]
-
-    def record(self, session: SessionPlan, mark_done: Callable[[SessionPlan], None], *, confirmed: bool) -> None:
-        mark_done(session)
-        self.done.append(session)
-        if confirmed:
-            self.confirmed.append(session)
-        self.sessions_done += 1
-
-    def finish_retry(self, manager: Any, total: int, mark_done: Callable[[SessionPlan], None]) -> None:
-        """After a clean shutdown, accept a synchronous retry only once the writer has exited."""
-        if self.pending_retry is None:
-            return
-        provider = _hindsight_provider(manager)
-        writer = getattr(provider, "_writer_thread", None)
-        if (getattr(provider, "_retain_async", None) is False and writer is not None
-                and not writer.is_alive() and getattr(provider, "_retain_backlog", None) == []):
-            self.record(self.pending_retry, mark_done, confirmed=True)
-            self.pending_retry = None
-            self.stopped_early = self.sessions_done < total
-            self.reason = ""
-            if self.stopped_early:
-                self.reason = "Hindsight finished the retry during shutdown. Run Backfill again to resume."
 
 
 def run_import(plan: Plan, manager: Any, mark_done: Callable[[SessionPlan], None], *,
@@ -409,16 +399,11 @@ def run_import(plan: Plan, manager: Any, mark_done: Callable[[SessionPlan], None
                 result.reason = (f"the provider reported a problem while storing session {session.session_id}, so "
                                  f"it was not marked as imported: {problems[0][:300]}")
                 break
-            # Hindsight parks transient failures outside its queue until the next
-            # retain or shutdown. Let shutdown make the final attempt before saving
-            # any IDs or fingerprints. Never start another session with a retry due.
-            if plan.provider == "hindsight" and getattr(_hindsight_provider(manager), "_retain_backlog", None):
-                result.pending_retry = session
-                result.stopped_early = True
-                result.reason = (f"Hindsight could not confirm the retry for session {session.session_id}. "
-                                 "It was left unmarked. Check the bank before retrying.")
-                break
-            result.record(session, mark_done, confirmed=drain is not None)
+            mark_done(session)
+            result.done.append(session)
+            if drain is not None:  # the provider confirmed this session's writes: a later drop cannot touch it
+                result.confirmed.append(session)
+            result.sessions_done += 1
     except KeyboardInterrupt:
         manager.flush_pending(30)
         result.stopped_early = True

@@ -1,10 +1,15 @@
 """Offline tests for the import engine (no Hermes needed): python tests/test_engine.py"""
+import importlib.util
 import logging
 import pathlib
 import sys
 
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
-import engine  # noqa: E402
+root = pathlib.Path(__file__).resolve().parents[1]
+spec = importlib.util.spec_from_file_location("backfill", root / "__init__.py")
+backfill = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = backfill
+spec.loader.exec_module(backfill)
+engine = backfill.engine
 
 
 class FakeManager:
@@ -82,7 +87,16 @@ def test_only_hindsight_append_probe_warning_is_exempt():
     with engine.ProviderWarnings("hindsight") as warnings:
         _check_api_supports_update_mode_append()
         logger.warning(notice)  # identical text from a different operation
-    assert warnings.records == [notice, "Another warning from the version probe", notice, notice]
+    assert len(warnings.records) == 4
+    assert all(notice not in record for record in warnings.records)
+
+
+def test_retry_filter_keeps_original_behavior_for_other_providers():
+    with engine.ProviderWarnings("fake") as warnings:
+        logging.getLogger("fake").error("Connection failed, retrying")
+        logging.getLogger("agent.memory_manager").warning("will retry")
+        logging.getLogger("fake").error("storage unavailable")
+    assert warnings.records == ["storage unavailable"]
 
 
 class QueuedProvider:
@@ -118,54 +132,6 @@ def test_provider_queue_not_drained_is_not_marked():
     manager.providers = [QueuedProvider(drains=False)]
     result = engine.run_import(plan_of("a", "b"), manager, lambda s: marked.append(s.session_id))
     assert marked == [] and result.stopped_early and "still processing" in result.reason
-
-
-class Hindsight(QueuedProvider):
-    name = "hindsight"
-    _retain_async = False
-
-    def __init__(self):
-        super().__init__(drains=True)
-        self._retain_backlog = ["retry"]
-        self._writer_thread = self
-        self.running = True
-
-    def is_alive(self):
-        return self.running
-
-
-def test_hindsight_defers_only_the_pending_session_until_shutdown():
-    provider = Hindsight()
-    manager, marked = FakeManager(), []
-    manager.providers = [provider]
-    plan = plan_of("a", "b")
-    plan.provider = "hindsight"
-    result = engine.run_import(plan, manager, marked.append)
-    assert not marked and result.stopped_early and manager.synced == ["a"]
-    # The writer temporarily empties the backlog before attempting a retry.
-    provider._retain_backlog.clear()
-    result.finish_retry(manager, 2, marked.append)
-    assert not marked
-    provider.running = False
-    result.finish_retry(manager, 2, marked.append)
-    assert marked == result.confirmed == [plan.sessions[0]]
-    assert result.stopped_early and result.sessions_done == 1 and "resume" in result.reason
-
-
-def test_hindsight_cannot_confirm_an_unresolved_or_async_retry():
-    provider = Hindsight()
-    manager, marked = FakeManager(), []
-    manager.providers = [provider]
-    plan = plan_of("a")
-    plan.provider = "hindsight"
-    result = engine.run_import(plan, manager, marked.append)
-    provider.running = False
-    result.finish_retry(manager, 1, marked.append)
-    assert not marked and result.stopped_early
-    provider._retain_async = True
-    provider._retain_backlog.clear()
-    result.finish_retry(manager, 1, marked.append)
-    assert not marked and result.stopped_early
 
 
 def test_session_switch_announces_each_original_session():
